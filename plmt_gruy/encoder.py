@@ -11,13 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Modified 2026-10-16: add pair GRU context; original AA terms preserved.
-"""Original local-encoder forward and AA aggregation, plus pair GRU only.
-
-AA message is copied from the reviewed Apache-2.0 HiVT-derived source, with
-only the relation additions shown in the package's message_diff.patch.
-Original copyright: 2022 Zikang Zhou. Original project files are not replaced.
-"""
+# Modified to encode causal motion and share per-scene neighbor selection.
+"""Local neighbor aggregation with directed-pair GRU relation context."""
 from typing import Optional
 import torch
 from torch import nn
@@ -45,8 +40,8 @@ class GRUAAEncoder(AAEncoder):
                 index: torch.Tensor,
                 ptr: OptTensor,
                 size_i: Optional[int],
-                theta,
-                velocity) -> torch.Tensor:
+                direction_cosine,
+                speed_difference) -> torch.Tensor:
         if rotate_mat is None:
             nbr_embed = self.nbr_embed([x_j, edge_attr])
         else:
@@ -61,7 +56,7 @@ class GRUAAEncoder(AAEncoder):
         value = self.lin_v(nbr_embed).view(-1, self.num_heads, self.embed_dim // self.num_heads)
         scale = (self.embed_dim // self.num_heads) ** 0.5
         alpha = (query * key).sum(dim=-1) / scale
-        Wvu = self.beta * torch.cos(theta) - self.gamma * velocity
+        Wvu = self.beta * direction_cosine - self.gamma * speed_difference
         Wvu = Wvu.reshape(-1, 1)
         if self._relation_context is None:
             raise RuntimeError('GRU attention used outside its local-encoder context')
@@ -79,20 +74,11 @@ class _OriginalDropWithGRU:
     def __getattr__(self, name):
         return getattr(self.original, name)
 
-    def __call__(self, edge_index, edge_attr, data, t):
-        # Call the original batch-global filter exactly once. Return its exact
-        # tuple, without recomputing scores, changing membership or reordering.
-        selected = self.original(edge_index, edge_attr, data, t)
-        row, col = edge_index
-        positions, velocity = data['positions'], data['velocity']
-        pi1, pi2 = positions[row, t], positions[row, t + 1]
-        pj1, pj2 = positions[col, t], positions[col, t + 1]
-        distance = torch.norm(pj1 - pi1, p=2, dim=-1)
-        delta_speed = torch.abs(velocity[row, t] - velocity[col, t])
-        theta = self.original.vectorized_angle(pi2 - pi1, pj2 - pj1)
-        # Only new GRU inputs are scaled. Original theta, dv, score and data
-        # remain untouched. These are exactly the three original physical terms.
-        features = torch.stack((distance / 50.0, delta_speed / 10.0, torch.cos(theta)), dim=-1)
+    def __call__(self, edge_index, edge_attr, data, t, history_motion=None):
+        motion = self.original.motion_features(edge_index, edge_attr, data, t, history_motion)
+        selected = self.original.select(edge_index, edge_attr, data, motion)
+        distance, speed_difference, direction_cosine = motion
+        features = torch.stack((distance / 50.0, speed_difference / 10.0, direction_cosine), dim=-1)
         self.owner.relation_memory.step(edge_index, features)
         self.owner.aa_encoder._relation_context = self.owner.relation_memory.gather(selected[0])
         return selected
@@ -117,8 +103,6 @@ class GRULocalEncoder(LocalEncoder):
     def forward(self, data):
         try:
             self.relation_memory.begin(data.edge_index, data.num_nodes, data.x)
-            # Original subgraph, physical selection, temporal encoder and map
-            # interaction run unchanged. Only the wrapper/message add GRU.
             return super().forward(data)
         finally:
             self.aa_encoder._relation_context = None
