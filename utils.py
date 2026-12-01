@@ -11,12 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from copy import deepcopy
+# Modified for history-only motion and per-scene neighbor selection.
 from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
-import numpy as np
 from torch_geometric.data import Data
 
 
@@ -77,6 +76,18 @@ class DistanceDropEdge(object):
         return edge_index, edge_attr
 
 
+def historical_velocity(
+        positions: torch.Tensor, padding_mask: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Use consecutive valid history positions at the Argoverse 1 rate of 10 Hz."""
+    velocity = torch.zeros_like(positions)
+    valid = torch.zeros_like(padding_mask)
+    valid[:, 1:] = ~padding_mask[:, 1:] & ~padding_mask[:, :-1]
+    displacement = positions[:, 1:] - positions[:, :-1]
+    velocity[:, 1:] = displacement.masked_fill(~valid[:, 1:].unsqueeze(-1), 0.0) / 0.1
+    return velocity, valid
+
+
 class ImprovedDropEdge(object):
 
     def __init__(self, alpha, beta, gamma, min_score=0.1, rate=0.8) -> None:
@@ -86,170 +97,51 @@ class ImprovedDropEdge(object):
         self.min_score = min_score
         self.rate = rate
 
-    def __call__(self,
-                 edge_index: torch.Tensor,
-                 edge_attr: torch.Tensor,
-                 data,
-                 t) -> Tuple[torch.Tensor, torch.Tensor]:
-        
-        # if self.max_distance is None:
-        #     return edge_index, edge_attr
-        # row, col = edge_index
-        # mask = torch.norm(edge_attr, p=2, dim=-1) < self.max_distance
-        # edge_index = torch.stack([row[mask], col[mask]], dim=0)
-        # edge_attr = edge_attr[mask]
+    def __call__(self, edge_index, edge_attr, data, t, history_motion=None):
+        features = self.motion_features(edge_index, edge_attr, data, t, history_motion)
+        return self.select(edge_index, edge_attr, data, features)
 
-        def aaa(edge_index, edge_attr, data, t):
-            positions = data["positions"]
-            velocity = data["velocity"]
-
-            row, col = edge_index
-
-            score_list = []
-            # 提供给后面注意力部分使用，避免后面重复计算
-            theta_list = torch.zeros_like(row).float()
-            dv_list = torch.zeros_like(row).float()
-
-            for edge_i, (i, j) in enumerate(zip(row, col)):
-                pi1 = positions[i, t]
-                pi2 = positions[i, t+1]
-                pj1 = positions[j, t]
-                pj2 = positions[j, t+1]
-                vi = velocity[i, t]
-                vj = velocity[j, t]
-                
-                d = torch.norm(pj1 - pi1, p=2, dim=-1).item()
-                dv = (vi - vj).abs().item()
-                veci = pi2 - pi1
-                vecj = pj2 - pj1
-                theta = self.calculate_angle_radians(veci.cpu().numpy(), vecj.cpu().numpy())
-
-                if theta is None:
-                    theta_list[edge_i] = torch.pi / 2.0
-                else:
-                    theta_list[edge_i] = theta
-                dv_list[edge_i] = dv
-                
-                if theta is not None:
-                    score = -self.alpha * d - self.beta * dv + self.gamma * theta
-                else:
-                    score = -self.alpha * d - self.beta * dv
-            
-                score_list.append([edge_i, score])
-
-            score_list_t = deepcopy(score_list)
-            
-            score_list = sorted(score_list, key=lambda x:x[1], reverse=True)
-        
-
-            # 选出得分最高的部分
-            mask = torch.zeros_like(row).bool()
-            total_num = len(score_list)
-            remain_num = int(total_num * self.rate)
-            for i in range(remain_num):
-                edge_i = score_list[i][0]
-                mask[edge_i] = True
-
-            # # 选出得分大于阈值的部分
-            # mask = torch.zeros_like(row).bool()
-            # total_num = len(score_list)
-            # for i in range(total_num):
-            #     if score_list[i][1] > self.min_score:
-            #         edge_i = score_list[i][0]
-            #         mask[edge_i] = True
-
-            edge_index = torch.stack([row[mask], col[mask]], dim=0)
-            theta_list = theta_list[mask]
-            dv_list = dv_list[mask]
-            edge_attr = edge_attr[mask]
-
-            return edge_index, edge_attr, theta_list, dv_list, score_list_t
-        
-        # edge_index_0, edge_attr_0, theta_list_0, dv_list_0, score_list_t = aaa(deepcopy(edge_index), deepcopy(edge_attr), deepcopy(data), t)
-        
-        positions = data["positions"]
-        velocity = data["velocity"]
-        
+    def motion_features(self, edge_index, edge_attr, data, t, history_motion=None):
+        if history_motion is None:
+            history_motion = historical_velocity(data['positions'][:, :t + 1],
+                                                 data['padding_mask'][:, :t + 1])
+        velocities, velocity_valid = history_motion
         row, col = edge_index
-        
-        # 向量化计算所有边的特征
-        pi1 = positions[row, t]      # shape: [E, 2]
-        pi2 = positions[row, t+1]    # shape: [E, 2]
-        pj1 = positions[col, t]      # shape: [E, 2]
-        pj2 = positions[col, t+1]    # shape: [E, 2]
-        vi = velocity[row, t]        # shape: [E, 1]
-        vj = velocity[col, t]        # shape: [E, 1]
-        
-        # 计算距离d (L2范数)
-        d = torch.norm(pj1 - pi1, p=2, dim=-1)  # shape: [E]
-        
-        # 计算速度差dv
-        dv = torch.abs(vi - vj)   # shape: [E]
-        
-        # 计算角度theta (向量化)
-        veci = pi2 - pi1  # shape: [E, 2]
-        vecj = pj2 - pj1  # shape: [E, 2]
-        # 使用向量化角度计算替代循环
-        theta = self.vectorized_angle(veci, vecj)  # shape: [E]
-        
-        # 计算得分score (完全在GPU上计算)
-        score = -self.alpha * d - self.beta * dv + self.gamma * torch.cos(theta)  # shape: [E]
-        
-        # 选择top-k边
-        remain_num = int(edge_index.size(1) * self.rate)
-        _, topk_indices = torch.topk(score, k=remain_num, largest=True)
-        topk_indices, _ = topk_indices.sort()
-        # 使用高级索引直接获取结果
-        edge_index = edge_index[:, topk_indices]
-        theta_list = theta[topk_indices]
-        dv_list = dv[topk_indices]
-        edge_attr = edge_attr[topk_indices]
+        source = velocities[row, t]
+        target = velocities[col, t]
+        source_speed = source.norm(p=2, dim=-1)
+        target_speed = target.norm(p=2, dim=-1)
+        pair_valid = velocity_valid[row, t] & velocity_valid[col, t]
 
-        # # 创建mask
-        # mask = score > self.min_score  # [E]
-        # # 应用mask
-        # edge_index = edge_index[:, mask]
-        # theta_list = theta[mask]
-        # dv_list = dv[mask]
-        # edge_attr = edge_attr[mask]
-    
-        return edge_index, edge_attr, theta_list, dv_list
+        distance = edge_attr.norm(p=2, dim=-1)
+        speed_difference = (source_speed - target_speed).abs().masked_fill(~pair_valid, 0.0)
+        speed_product = (source_speed * target_speed).clamp_min(1e-6)
+        direction_cosine = ((source * target).sum(dim=-1) / speed_product).clamp(-1.0, 1.0)
+        direction_cosine = direction_cosine.masked_fill(~pair_valid, 0.0)
+        return distance, speed_difference, direction_cosine
 
-    def vectorized_angle(self, a, b):
-        """向量化计算两个向量间的夹角(弧度)"""
-        # 点积: a·b = |a||b|cosθ
-        dot_product = (a * b).sum(dim=-1)  # shape: [E]
-        
-        # 模长乘积: |a||b|
-        norm_product = torch.norm(a, p=2, dim=-1) * torch.norm(b, p=2, dim=-1)  # shape: [E]
-        
-        # 避免除零错误
-        safe_norm = torch.clamp(norm_product, min=1e-6)
-        
-        # cosθ = (a·b)/(|a||b|)
-        cos_theta = dot_product / safe_norm
-        
-        # 处理数值误差保证在[-1, 1]范围内
-        clamped_cos = torch.clamp(cos_theta, -1.0, 1.0)
-        
-        # 反余弦得到角度(弧度)
-        return torch.acos(clamped_cos)  # shape: [E]
+    def select(self, edge_index, edge_attr, data, features):
+        distance, speed_difference, direction_cosine = features
+        scores = -self.alpha * distance - self.beta * speed_difference + self.gamma * direction_cosine
+        if 'batch' in data and data['batch'] is not None and getattr(data, 'num_graphs', None) != 1:
+            scenes = data['batch'][edge_index[0]]
+            keep = torch.zeros_like(scores, dtype=torch.bool)
+            for scene in scenes.unique():
+                candidates = (scenes == scene).nonzero(as_tuple=True)[0]
+                keep[candidates] = self._top_mask(scores[candidates])
+        else:
+            keep = self._top_mask(scores)
+        return edge_index[:, keep], edge_attr[keep], direction_cosine[keep], speed_difference[keep]
 
-    def calculate_angle_radians(self, v1, v2):
-        # 计算点积
-        dot_product = np.dot(v1, v2)
-        # 计算模长
-        norm_v1 = np.linalg.norm(v1)
-        norm_v2 = np.linalg.norm(v2)
-        # 处理模长为零的异常情况
-        if norm_v1 == 0 or norm_v2 == 0:
-            # raise ValueError("向量长度不能为零")
-            return None
-        # 计算余弦值并限制范围（防止浮点误差）
-        cos_theta = np.clip(dot_product / (norm_v1 * norm_v2), -1.0, 1.0)
-        # 计算弧度值
-        angle_rad = np.arccos(cos_theta)
-        return angle_rad
+    def _top_mask(self, scores):
+        count = int(scores.numel() * self.rate)
+        if count == 0:
+            return torch.zeros_like(scores, dtype=torch.bool)
+        cutoff = scores.kthvalue(scores.numel() - count + 1).values
+        above = scores > cutoff
+        tied = scores == cutoff
+        # Break cutoff ties by the existing candidate-edge order within the scene.
+        return above | (tied & (tied.long().cumsum(0) <= count - above.sum()))
 
 
 def init_weights(m: nn.Module) -> None:
