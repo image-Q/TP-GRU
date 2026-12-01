@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Modified to cache valid backward-difference speeds from history only.
 import os
 from itertools import permutations
 from itertools import product
@@ -24,7 +25,7 @@ from torch_geometric.data import Data
 from torch_geometric.data import Dataset
 from tqdm import tqdm
 
-from utils import TemporalData
+from utils import TemporalData, historical_velocity
 
 
 class ArgoverseV1Dataset(Dataset):
@@ -84,7 +85,22 @@ class ArgoverseV1Dataset(Dataset):
         return len(self._raw_file_names)
 
     def get(self, idx) -> Data:
-        return torch.load(self.processed_paths[idx])
+        data = torch.load(self.processed_paths[idx])
+        if 'velocity_valid' not in data:
+            # Upgrade old cached velocities in memory. Keep files in place.
+            data.velocity, data.velocity_valid = cached_speed(
+                data.positions, data.padding_mask, data.x.size(1))
+        return data
+
+
+def cached_speed(positions, padding_mask, historical_steps):
+    velocities, valid = historical_velocity(positions[:, :historical_steps],
+                                            padding_mask[:, :historical_steps])
+    speed = positions.new_zeros(positions.shape[:2])
+    velocity_valid = torch.zeros_like(padding_mask)
+    speed[:, :historical_steps] = velocities.norm(p=2, dim=-1)
+    velocity_valid[:, :historical_steps] = valid
+    return speed, velocity_valid
 
 
 def process_argoverse(split: str,
@@ -103,15 +119,16 @@ def process_argoverse(split: str,
     df = df[df['TRACK_ID'].isin(actor_ids)]
     num_nodes = len(actor_ids)
 
-    av_df = df[df['OBJECT_TYPE'] == 'AV'].iloc
-    av_index = actor_ids.index(av_df[0]['TRACK_ID'])
-    agent_df = df[df['OBJECT_TYPE'] == 'AGENT'].iloc
+    av_history = historical_df[historical_df['OBJECT_TYPE'] == 'AV'].sort_values('TIMESTAMP')
+    av_index = actor_ids.index(av_history.iloc[0]['TRACK_ID'])
+    agent_df = historical_df[historical_df['OBJECT_TYPE'] == 'AGENT'].iloc
     agent_index = actor_ids.index(agent_df[0]['TRACK_ID'])
     city = df['CITY_NAME'].values[0]
 
     # make the scene centered at AV
-    origin = torch.tensor([av_df[19]['X'], av_df[19]['Y']], dtype=torch.float)      # 获取第 20 帧（输入的最后一帧）的AV位置
-    av_heading_vector = origin - torch.tensor([av_df[18]['X'], av_df[18]['Y']], dtype=torch.float)
+    origin = torch.tensor(av_history[['X', 'Y']].iloc[-1].to_numpy(), dtype=torch.float)
+    previous_av = av_history.iloc[-2] if len(av_history) > 1 else av_history.iloc[-1]
+    av_heading_vector = origin - torch.tensor([previous_av['X'], previous_av['Y']], dtype=torch.float)
     theta = torch.atan2(av_heading_vector[1], av_heading_vector[0])
     rotate_mat = torch.tensor([[torch.cos(theta), -torch.sin(theta)],
                                [torch.sin(theta), torch.cos(theta)]])
@@ -131,7 +148,7 @@ def process_argoverse(split: str,
             padding_mask[node_idx, 20:] = True
         xy = torch.from_numpy(np.stack([actor_df['X'].values, actor_df['Y'].values], axis=-1)).float()
         x[node_idx, node_steps] = torch.matmul(xy - origin, rotate_mat)
-        node_historical_steps = list(filter(lambda node_step: node_step < 20, node_steps))
+        node_historical_steps = sorted(node_step for node_step in node_steps if node_step < 20)
         if len(node_historical_steps) > 1:  # calculate the heading of the actor (approximately)
             heading_vector = x[node_idx, node_historical_steps[-1]] - x[node_idx, node_historical_steps[-2]]
             rotate_angles[node_idx] = torch.atan2(heading_vector[1], heading_vector[0])
@@ -175,25 +192,13 @@ def process_argoverse(split: str,
     y = None if split == 'test' else x[:, 20:]
     seq_id = os.path.splitext(os.path.basename(raw_path))[0]
 
-    # 计算每个目标的速度
-    velocity = torch.zeros(num_nodes, 50, dtype=torch.float)
-    for t in range(50):
-        for node_i in range(num_nodes):
-            if t < 49:
-                p1 = positions[node_i, t]
-                p2 = positions[node_i, t+1]
-                d = torch.norm(p2 - p1, p=2, dim=-1)
-                dt = timestamps[t+1] - timestamps[t]
-                v = d / dt
-                velocity[node_i, t] = v
-            # 如果是最后一个点,无法计算,用倒数第二个点的速度来表示
-            elif t == 49:
-                velocity[node_i, 49] = velocity[node_i, 48]
+    velocity, velocity_valid = cached_speed(positions, padding_mask, len(historical_timestamps))
 
     data.update({
         'x': x[:, : 20],  # [N, 20, 2]
         'positions': positions,  # [N, 50, 2]，每个节点的位置（以origin为原点）
-        'velocity': velocity,   # [N, 50]，每个节点的速度（以origin为原点）
+        'velocity': velocity,  # [N, 50], historical speed in m/s and zero elsewhere
+        'velocity_valid': velocity_valid,  # [N, 50], false outside valid history pairs
         'edge_index': edge_index,  # [2, N x N - 1]，图的邻接矩阵
         'y': y,  # [N, 30, 2]
         'num_nodes': num_nodes,
