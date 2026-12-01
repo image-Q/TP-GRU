@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Modified to share causal motion features across all local attention paths.
 from typing import Optional, Tuple
 
 import torch
@@ -29,7 +30,7 @@ from models import MultipleInputEmbedding
 from models import SingleInputEmbedding
 from utils import DistanceDropEdge, ImprovedDropEdge
 from utils import TemporalData
-from utils import init_weights
+from utils import historical_velocity, init_weights
 
 
 class LocalEncoder(nn.Module):
@@ -69,26 +70,37 @@ class LocalEncoder(nn.Module):
                                     dropout=dropout)
 
     def forward(self, data: TemporalData) -> torch.Tensor:
+        history_motion = historical_velocity(data['positions'][:, :self.historical_steps],
+                                             data['padding_mask'][:, :self.historical_steps])
         for t in range(self.historical_steps):
             data[f'edge_index_{t}'], _ = subgraph(subset=~data['padding_mask'][:, t], edge_index=data.edge_index)
             data[f'edge_attr_{t}'] = \
                 data['positions'][data[f'edge_index_{t}'][0], t] - data['positions'][data[f'edge_index_{t}'][1], t]
         if self.parallel:
-            snapshots = [None] * self.historical_steps
+            snapshots = []
+            direction_cosines = []
+            speed_differences = []
             for t in range(self.historical_steps):
-                edge_index, edge_attr, theta_list, dv_list = self.imroved_drop_edge(data[f'edge_index_{t}'], data[f'edge_attr_{t}'], data, t)
-                snapshots[t] = Data(x=data.x[:, t], edge_index=edge_index, edge_attr=edge_attr,
-                                    num_nodes=data.num_nodes)
+                edges, attributes, cosine, speed_difference = self.imroved_drop_edge(
+                    data[f'edge_index_{t}'], data[f'edge_attr_{t}'], data, t, history_motion)
+                snapshots.append(Data(x=data.x[:, t], edge_index=edges, edge_attr=attributes,
+                                      num_nodes=data.num_nodes))
+                direction_cosines.append(cosine)
+                speed_differences.append(speed_difference)
             batch = Batch.from_data_list(snapshots)
             out = self.aa_encoder(x=batch.x, t=None, edge_index=batch.edge_index, edge_attr=batch.edge_attr,
-                                  bos_mask=data['bos_mask'], rotate_mat=data['rotate_mat'], theta=theta_list, velocity=dv_list)
+                                  bos_mask=data['bos_mask'], rotate_mat=data['rotate_mat'],
+                                  direction_cosine=torch.cat(direction_cosines),
+                                  speed_difference=torch.cat(speed_differences))
             out = out.view(self.historical_steps, out.shape[0] // self.historical_steps, -1)
         else:
             out = [None] * self.historical_steps
             for t in range(self.historical_steps):
-                edge_index, edge_attr, theta_list, dv_list = self.imroved_drop_edge(data[f'edge_index_{t}'], data[f'edge_attr_{t}'], data, t)
+                edge_index, edge_attr, cosine, speed_difference = self.imroved_drop_edge(
+                    data[f'edge_index_{t}'], data[f'edge_attr_{t}'], data, t, history_motion)
                 out[t] = self.aa_encoder(x=data.x[:, t], t=t, edge_index=edge_index, edge_attr=edge_attr,
-                                         bos_mask=data['bos_mask'][:, t], rotate_mat=data['rotate_mat'], theta=theta_list, velocity=dv_list)
+                                         bos_mask=data['bos_mask'][:, t], rotate_mat=data['rotate_mat'],
+                                         direction_cosine=cosine, speed_difference=speed_difference)
             out = torch.stack(out)  # [T, N, D]
         out = self.temporal_encoder(x=out, padding_mask=data['padding_mask'][:, : self.historical_steps])
         edge_index, edge_attr = self.drop_edge(data['lane_actor_index'], data['lane_actor_vectors'])
@@ -149,8 +161,8 @@ class AAEncoder(MessagePassing):
                 bos_mask: torch.Tensor,
                 rotate_mat: Optional[torch.Tensor] = None,
                 size: Size = None,
-                theta=None,
-                velocity=None) -> torch.Tensor:
+                direction_cosine=None,
+                speed_difference=None) -> torch.Tensor:
         if self.parallel:
             if rotate_mat is None:
                 center_embed = self.center_embed(x.view(self.historical_steps, x.shape[0] // self.historical_steps, -1))
@@ -160,7 +172,7 @@ class AAEncoder(MessagePassing):
                                  rotate_mat.expand(self.historical_steps, *rotate_mat.shape)).squeeze(-2))
             center_embed = torch.where(bos_mask.t().unsqueeze(-1),
                                        self.bos_token.unsqueeze(-2),
-                                       center_embed).view(x.shape[0], -1)
+                                       center_embed).reshape(x.shape[0], -1)
         else:
             if rotate_mat is None:
                 center_embed = self.center_embed(x)
@@ -168,7 +180,7 @@ class AAEncoder(MessagePassing):
                 center_embed = self.center_embed(torch.bmm(x.unsqueeze(-2), rotate_mat).squeeze(-2))
             center_embed = torch.where(bos_mask.unsqueeze(-1), self.bos_token[t], center_embed)
         center_embed = center_embed + self._mha_block(self.norm1(center_embed), x, edge_index, edge_attr, rotate_mat,
-                                                      size, theta, velocity)
+                                                      size, direction_cosine, speed_difference)
         center_embed = center_embed + self._ff_block(self.norm2(center_embed))
         return center_embed
 
@@ -181,8 +193,8 @@ class AAEncoder(MessagePassing):
                 index: torch.Tensor,
                 ptr: OptTensor,
                 size_i: Optional[int],
-                theta,
-                velocity) -> torch.Tensor:
+                direction_cosine,
+                speed_difference) -> torch.Tensor:
         if rotate_mat is None:
             nbr_embed = self.nbr_embed([x_j, edge_attr])
         else:
@@ -197,7 +209,7 @@ class AAEncoder(MessagePassing):
         value = self.lin_v(nbr_embed).view(-1, self.num_heads, self.embed_dim // self.num_heads)
         scale = (self.embed_dim // self.num_heads) ** 0.5
         alpha = (query * key).sum(dim=-1) / scale
-        Wvu = self.beta * torch.cos(theta) - self.gamma * velocity
+        Wvu = self.beta * direction_cosine - self.gamma * speed_difference
         Wvu = Wvu.reshape(-1, 1)
         alpha = softmax(alpha + Wvu, index, ptr, size_i)
         alpha = self.attn_drop(alpha)
@@ -217,10 +229,12 @@ class AAEncoder(MessagePassing):
                    edge_attr: torch.Tensor,
                    rotate_mat: Optional[torch.Tensor],
                    size: Size,
-                   theta,
-                   velocity) -> torch.Tensor:
+                   direction_cosine,
+                   speed_difference) -> torch.Tensor:
         center_embed = self.out_proj(self.propagate(edge_index=edge_index, x=x, center_embed=center_embed,
-                                                    edge_attr=edge_attr, rotate_mat=rotate_mat, size=size, theta=theta, velocity=velocity))
+                                                    edge_attr=edge_attr, rotate_mat=rotate_mat, size=size,
+                                                    direction_cosine=direction_cosine,
+                                                    speed_difference=speed_difference))
         return self.proj_drop(center_embed)
 
     def _ff_block(self, x: torch.Tensor) -> torch.Tensor:
